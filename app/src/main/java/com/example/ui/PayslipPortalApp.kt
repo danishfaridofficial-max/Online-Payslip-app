@@ -268,11 +268,6 @@ fun PayslipPortalApp(viewModel: PayslipViewModel) {
                         }
                     }
 
-                    // Loading Overlay
-                    if (state.isLoading) {
-                        LoadingOverlay(message = state.loadingMessage)
-                    }
-
                     // HRMIS Forgot Password Overlay
                     if (state.showForgotPasswordModal) {
                         HrmisForgotPasswordOverlay(
@@ -293,6 +288,7 @@ fun PayslipPortalApp(viewModel: PayslipViewModel) {
                         HrmisChangePasswordOverlay(
                             currentPass = state.changeCurrentPassInput,
                             newPass = state.changeNewPassInput,
+                            isLoading = state.isLoading,
                             onCurrentPassChange = viewModel::onChangeCurrentPassChanged,
                             onNewPassChange = viewModel::onChangeNewPassChanged,
                             onSubmit = viewModel::onSubmitChangePassword,
@@ -349,6 +345,11 @@ fun PayslipPortalApp(viewModel: PayslipViewModel) {
                             versionText = updateConfig.remoteVersionText,
                             updateLink = updateConfig.updateLink
                         )
+                    }
+
+                    // Loading Overlay (rendered last so it appears on top of all modals and dialogs)
+                    if (state.isLoading) {
+                        LoadingOverlay(message = state.loadingMessage)
                     }
                 }
             }

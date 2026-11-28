@@ -1,0 +1,1077 @@
+// ============================================================================
+// ONLINE PAYSLIP — UPDATED SECURE APPS SCRIPT (Code.gs)
+// - Compatible with PRIVATE ("Restricted") Google Sheets
+// - NO password hashing in 'Users' tab (manual reset in Sheet still works)
+// - Brute-force lock (5 wrong attempts -> 15 min cooldown)
+// - Session Token + Reset Token + App Token protection on sensitive actions
+// ============================================================================
+
+const APP_API_TOKEN = "KP_PAYSLIP_APP_2026_V2_GUARD";
+const SESSION_TTL_SECONDS = 21600; // 6 hours
+const RESET_TTL_SECONDS = 600;     // 10 minutes
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCKOUT_SECONDS = 900;       // 15 minutes
+
+function isAuthorizedAppClient(e) {
+  const token = e && e.parameter ? (e.parameter.appToken || "").toString().trim() : "";
+  return token === APP_API_TOKEN;
+}
+
+function doGet(e) {
+  const action = e && e.parameter ? e.parameter.action : null;
+
+  // Sensitive actions are BLOCKED on GET URLs — POST only!
+  const postOnlyActions = [
+    "verifyPassword",
+    "savePassword",
+    "saveRecoveryEmail",
+    "saveEmail",
+    "getRecoveryEmail",
+    "search",
+    "verifyPersonnelNoForReset",
+    "verifyRecoveryEmailForReset"
+  ];
+  if (action && postOnlyActions.indexOf(action) !== -1) {
+    return jsonResponse({
+      success: false,
+      message: "سیکیورٹی الرٹ: براہ کرم تازہ ترین ایپ ورژن استعمال کریں۔"
+    });
+  }
+
+  // ===== READ-ONLY PUBLIC CONFIG ACTIONS (Master Sheet stays Private!) =====
+  if (action === "districts") {
+    return jsonResponse(getAvailableDistricts());
+  }
+
+  if (action === "activeMonths") {
+    return jsonResponse(getActiveMonths());
+  }
+
+  if (action === "appUpdate") {
+    return jsonResponse(getAppUpdateConfig());
+  }
+
+  if (action === "traffic") {
+    return jsonResponse(pingAndGetOnlineCount(e.parameter.userId));
+  }
+
+  if (action === "banner") {
+    return jsonResponse(getLiveBannerNews());
+  }
+
+  // ===== DEFAULT MODE: serve the HTML page itself (used when hosted inside Apps Script) =====
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle('Online Payslip Bannu')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function doPost(e) {
+  const action = e && e.parameter ? e.parameter.action : null;
+  if (!action) {
+    return jsonResponse({ success: false, message: "Invalid request" });
+  }
+
+  // Public config routes (also allowed over POST)
+  if (action === "districts") return jsonResponse(getAvailableDistricts());
+  if (action === "activeMonths") return jsonResponse(getActiveMonths());
+  if (action === "appUpdate") return jsonResponse(getAppUpdateConfig());
+  if (action === "traffic") return jsonResponse(pingAndGetOnlineCount(e.parameter.userId));
+  if (action === "banner") return jsonResponse(getLiveBannerNews());
+
+  // Enforce App Guard Token on all sensitive POST actions
+  if (!isAuthorizedAppClient(e)) {
+    return jsonResponse({
+      success: false,
+      message: "سیکیورٹی الرٹ: غیر مجاز درخواست مسترد کر دی گئی۔"
+    });
+  }
+
+  if (action === "verifyPassword") {
+    return jsonResponse(verifyEmployeePassword(e.parameter.cnic, e.parameter.password));
+  }
+
+  if (action === "savePassword") {
+    return jsonResponse(
+      saveEmployeePassword(
+        e.parameter.cnic,
+        e.parameter.password,
+        e.parameter.email,
+        e.parameter.sessionToken,
+        e.parameter.resetToken,
+        e.parameter.currentPassword
+      )
+    );
+  }
+
+  if (action === "saveRecoveryEmail" || action === "saveEmail") {
+    return jsonResponse(
+      saveRecoveryEmail(e.parameter.cnic, e.parameter.email, e.parameter.sessionToken)
+    );
+  }
+
+  if (action === "getRecoveryEmail") {
+    return jsonResponse(getRecoveryEmail(e.parameter.cnic, e.parameter.sessionToken));
+  }
+
+  if (action === "verifyPersonnelNoForReset") {
+    return jsonResponse(
+      verifyPersonnelNoForReset(
+        e.parameter.district,
+        e.parameter.category,
+        e.parameter.month,
+        e.parameter.year,
+        e.parameter.cnic,
+        e.parameter.personnelNo
+      )
+    );
+  }
+
+  if (action === "verifyRecoveryEmailForReset") {
+    return jsonResponse(verifyRecoveryEmailForReset(e.parameter.cnic, e.parameter.email));
+  }
+
+  if (action === "search") {
+    return jsonResponse(
+      authorizedSearchPaySlip(
+        e.parameter.district,
+        e.parameter.category,
+        e.parameter.month,
+        e.parameter.year,
+        e.parameter.query,
+        e.parameter.sessionToken
+      )
+    );
+  }
+
+  return jsonResponse({ success: false, message: "Unknown action" });
+}
+
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * Helper: Validates sessionToken stored in ScriptCache during login.
+ */
+function isValidSessionToken(cleanCnic, sessionToken) {
+  if (!cleanCnic || !sessionToken) return false;
+  const cached = CacheService.getScriptCache().get("sess_" + cleanCnic);
+  return Boolean(cached && cached === sessionToken.toString().trim());
+}
+
+/**
+ * Verify Employee Password from 'Users' Tab (NO hashing so manual Sheet edits stay simple)
+ * Col A = CNIC, Col B = Password, Col D = RecoveryEmail
+ */
+function verifyEmployeePassword(cnic, enteredPassword) {
+  try {
+    if (!cnic) {
+      return { success: true, match: false, message: "شناختی کارڈ نمبر درج کریں" };
+    }
+    const cleanCnic = cnic.toString().replace(/[-\s]/g, "").trim();
+    const cleanEntered = (enteredPassword || "").toString().trim();
+    if (cleanCnic.length < 13 || !/^\d+$/.test(cleanCnic)) {
+      return { success: true, match: false, message: "درست 13 ہندسوں کا شناختی کارڈ نمبر درج کریں" };
+    }
+
+    const cache = CacheService.getScriptCache();
+    const lockKey = "bf_lock_" + cleanCnic;
+    const failKey = "bf_fail_" + cleanCnic;
+
+    if (cache.get(lockKey)) {
+      return {
+        success: true,
+        match: false,
+        locked: true,
+        message: "زیادہ غلط کوششوں کی وجہ سے اکاؤنٹ 15 منٹ کے لیے عارضی طور پر بند کر دیا گیا ہے۔"
+      };
+    }
+
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    let usersSheet = masterSs.getSheetByName("Users");
+
+    if (!usersSheet) {
+      usersSheet = masterSs.insertSheet("Users");
+      usersSheet.appendRow(["CNIC", "Password", "UpdatedAt", "RecoveryEmail", "EmailUpdatedAt"]);
+    }
+
+    const data = usersSheet.getDataRange().getValues();
+    let savedPass = "";
+    let savedEmail = "";
+
+    for (let i = 1; i < data.length; i++) {
+      const rowCnic = (data[i][0] || "").toString().replace(/[-\s]/g, "").trim();
+      if (rowCnic === cleanCnic) {
+        savedPass = (data[i][1] || "").toString().trim();
+        savedEmail = (data[i][3] || "").toString().trim();
+        break;
+      }
+    }
+
+    // Default password CNIC itself agar user ne customize nahi kiya
+    const effectivePassword = savedPass ? savedPass : cleanCnic;
+
+    if (cleanEntered === effectivePassword) {
+      cache.remove(failKey);
+      cache.remove(lockKey);
+
+      const sessionToken = Utilities.getUuid() + "-" + Utilities.getUuid().substring(0, 8);
+      cache.put("sess_" + cleanCnic, sessionToken, SESSION_TTL_SECONDS);
+
+      return {
+        success: true,
+        match: true,
+        isDefault: !savedPass || savedPass === cleanCnic,
+        email: savedEmail || "",
+        sessionToken: sessionToken,
+        message: "پاس ورڈ درست ہے"
+      };
+    } else {
+      const fails = (parseInt(cache.get(failKey) || "0", 10) || 0) + 1;
+      if (fails >= MAX_FAILED_ATTEMPTS) {
+        cache.put(lockKey, "1", LOCKOUT_SECONDS);
+        cache.remove(failKey);
+        return {
+          success: true,
+          match: false,
+          locked: true,
+          message: "زیادہ غلط کوششوں کی وجہ سے اکاؤنٹ 15 منٹ کے لیے عارضی طور پر بند کر دیا گیا ہے۔"
+        };
+      }
+      cache.put(failKey, fails.toString(), LOCKOUT_SECONDS);
+      return {
+        success: true,
+        match: false,
+        message: "پاس ورڈ درست نہیں ہے"
+      };
+    }
+  } catch (err) {
+    return { success: false, match: false, error: err.toString() };
+  }
+}
+
+/**
+ * Save or Update Employee Password in 'Users' Tab (Plain text in Private Sheet as requested)
+ * Requires EITHER valid sessionToken, one-time resetToken, or matching currentPassword.
+ */
+function saveEmployeePassword(cnic, newPassword, email, sessionToken, resetToken, currentPassword) {
+  try {
+    if (!cnic || !newPassword) {
+      return { success: false, message: "شناختی کارڈ اور پاس ورڈ ضروری ہیں" };
+    }
+    const cleanCnic = cnic.toString().replace(/[-\s]/g, "").trim();
+    const cleanPass = newPassword.toString().trim();
+    if (cleanCnic.length < 13 || cleanPass.length < 4) {
+      return { success: false, message: "پاس ورڈ کم از کم 4 حروف کا ہونا چاہیے" };
+    }
+
+    const cache = CacheService.getScriptCache();
+    let authorized = isValidSessionToken(cleanCnic, sessionToken);
+
+    if (!authorized && resetToken) {
+      const resetKey = "reset_" + cleanCnic;
+      const expectedReset = cache.get(resetKey);
+      if (expectedReset && expectedReset === resetToken.toString().trim()) {
+        authorized = true;
+        cache.remove(resetKey); // one-time use
+      }
+    }
+
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    let usersSheet = masterSs.getSheetByName("Users");
+    if (!usersSheet) {
+      usersSheet = masterSs.insertSheet("Users");
+      usersSheet.appendRow(["CNIC", "Password", "UpdatedAt", "RecoveryEmail", "EmailUpdatedAt"]);
+    }
+
+    const data = usersSheet.getDataRange().getValues();
+    let foundRow = -1;
+    let existingPass = "";
+
+    for (let i = 1; i < data.length; i++) {
+      const rowCnic = (data[i][0] || "").toString().replace(/[-\s]/g, "").trim();
+      if (rowCnic === cleanCnic) {
+        foundRow = i + 1;
+        existingPass = (data[i][1] || "").toString().trim();
+        break;
+      }
+    }
+
+    if (!authorized && currentPassword) {
+      const effectiveCurrent = existingPass ? existingPass : cleanCnic;
+      if (currentPassword.toString().trim() === effectiveCurrent) {
+        authorized = true;
+      }
+    }
+
+    if (!authorized) {
+      return { success: false, message: "سیکیورٹی الرٹ: تصدیق کے بغیر پاس ورڈ تبدیل نہیں کیا جا سکتا۔" };
+    }
+
+    const cleanEmail = email ? email.toString().trim() : "";
+    const hasValidEmail = cleanEmail && /^\S+@\S+\.\S+$/.test(cleanEmail);
+
+    if (hasValidEmail) {
+      if (!(usersSheet.getRange(1, 4).getValue() || "").toString().trim()) {
+        usersSheet.getRange(1, 4).setValue("RecoveryEmail");
+      }
+      if (!(usersSheet.getRange(1, 5).getValue() || "").toString().trim()) {
+        usersSheet.getRange(1, 5).setValue("EmailUpdatedAt");
+      }
+    }
+
+    const nowStr = Utilities.formatDate(new Date(), "GMT+5", "yyyy-MM-dd HH:mm:ss");
+
+    if (foundRow > 0) {
+      usersSheet.getRange(foundRow, 2).setValue(cleanPass);
+      usersSheet.getRange(foundRow, 3).setValue(nowStr);
+      if (hasValidEmail) {
+        usersSheet.getRange(foundRow, 4).setValue(cleanEmail);
+        usersSheet.getRange(foundRow, 5).setValue(nowStr);
+      }
+    } else {
+      if (hasValidEmail) {
+        usersSheet.appendRow([cleanCnic, cleanPass, nowStr, cleanEmail, nowStr]);
+      } else {
+        usersSheet.appendRow([cleanCnic, cleanPass, nowStr]);
+      }
+    }
+
+    return {
+      success: true,
+      message: "پاس ورڈ کامیابی سے محفوظ ہو گیا"
+    };
+  } catch (err) {
+    return { success: false, error: err.toString() };
+  }
+}
+
+/**
+ * Save or Update Recovery Email in 'Users' Tab (Requires valid sessionToken)
+ */
+function saveRecoveryEmail(cnic, email, sessionToken) {
+  try {
+    if (!cnic || !email) {
+      return { success: false, message: "شناختی کارڈ اور ای میل ضروری ہیں" };
+    }
+    const cleanCnic = cnic.toString().replace(/[-\s]/g, "").trim();
+    if (!isValidSessionToken(cleanCnic, sessionToken)) {
+      return { success: false, message: "سیکیورٹی الرٹ: ای میل محفوظ کرنے کے لیے لاگ ان ضروری ہے۔" };
+    }
+
+    const cleanEmail = email.toString().trim();
+    if (!/^\S+@\S+\.\S+$/.test(cleanEmail)) {
+      return { success: false, message: "درست ای میل درج کریں" };
+    }
+
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    let usersSheet = masterSs.getSheetByName("Users");
+    if (!usersSheet) {
+      usersSheet = masterSs.insertSheet("Users");
+      usersSheet.appendRow(["CNIC", "Password", "UpdatedAt", "RecoveryEmail", "EmailUpdatedAt"]);
+    } else {
+      if (!(usersSheet.getRange(1, 4).getValue() || "").toString().trim()) {
+        usersSheet.getRange(1, 4).setValue("RecoveryEmail");
+      }
+      if (!(usersSheet.getRange(1, 5).getValue() || "").toString().trim()) {
+        usersSheet.getRange(1, 5).setValue("EmailUpdatedAt");
+      }
+    }
+
+    const data = usersSheet.getDataRange().getValues();
+    let foundRow = -1;
+
+    for (let i = 1; i < data.length; i++) {
+      const rowCnic = (data[i][0] || "").toString().replace(/[-\s]/g, "").trim();
+      if (rowCnic === cleanCnic) {
+        foundRow = i + 1;
+        break;
+      }
+    }
+
+    const nowStr = Utilities.formatDate(new Date(), "GMT+5", "yyyy-MM-dd HH:mm:ss");
+
+    if (foundRow > 0) {
+      usersSheet.getRange(foundRow, 4).setValue(cleanEmail);
+      usersSheet.getRange(foundRow, 5).setValue(nowStr);
+    } else {
+      usersSheet.appendRow([cleanCnic, "", "", cleanEmail, nowStr]);
+    }
+
+    return {
+      success: true,
+      message: "ریکوری ای میل محفوظ ہو گئی"
+    };
+  } catch (err) {
+    return { success: false, error: err.toString() };
+  }
+}
+
+/**
+ * Fetch Recovery Email for authenticated user ONLY (requires sessionToken)
+ */
+function getRecoveryEmail(cnic, sessionToken) {
+  try {
+    const cleanCnic = (cnic || "").toString().replace(/[-\s]/g, "").trim();
+    if (!isValidSessionToken(cleanCnic, sessionToken)) {
+      return { success: false, message: "Unauthorized" };
+    }
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    const usersSheet = masterSs.getSheetByName("Users");
+    if (!usersSheet) return { success: true, email: "" };
+
+    const data = usersSheet.getDataRange().getValues();
+    for (let i = 1; i < data.length; i++) {
+      const rowCnic = (data[i][0] || "").toString().replace(/[-\s]/g, "").trim();
+      if (rowCnic === cleanCnic) {
+        const email = (data[i][3] || "").toString().trim();
+        return { success: true, email: email, recoveryEmail: email };
+      }
+    }
+    return { success: true, email: "" };
+  } catch (err) {
+    return { success: false, error: err.toString() };
+  }
+}
+
+/**
+ * Forgot Password Method 1: Verify CNIC + Personnel No server-side without returning salary/bank data.
+ */
+function verifyPersonnelNoForReset(district, category, month, year, cnic, personnelNo) {
+  try {
+    const cleanCnic = (cnic || "").toString().replace(/[-\s]/g, "").trim();
+    const cleanPn = (personnelNo || "").toString().replace(/[-\s]/g, "").trim();
+    if (cleanCnic.length < 13 || !/^\d+$/.test(cleanCnic) || !cleanPn) {
+      return { success: true, match: false };
+    }
+
+    const cache = CacheService.getScriptCache();
+    const lockKey = "bf_reset_lock_" + cleanCnic;
+    const failKey = "bf_reset_fail_" + cleanCnic;
+    if (cache.get(lockKey)) {
+      return { success: true, match: false, locked: true };
+    }
+
+    const searchRes = searchPaySlip(district, category, month, year, cleanCnic);
+    if (!searchRes || !searchRes.success || !searchRes.data) {
+      return { success: true, match: false };
+    }
+
+    const returnedCnic = (searchRes.data.cnic || "").toString().replace(/[-\s]/g, "").trim();
+    if (returnedCnic !== cleanCnic) {
+      return { success: true, match: false };
+    }
+
+    const serverPn = (searchRes.data.personnelNo || "").toString().replace(/[-\s]/g, "").trim();
+    const normalizedServerPn = serverPn.replace(/^0+/, "");
+    const normalizedClientPn = cleanPn.replace(/^0+/, "");
+
+    if (serverPn && (serverPn === cleanPn || normalizedServerPn === normalizedClientPn)) {
+      cache.remove(failKey);
+      const resetToken = Utilities.getUuid();
+      cache.put("reset_" + cleanCnic, resetToken, RESET_TTL_SECONDS);
+      return { success: true, match: true, resetToken: resetToken };
+    }
+
+    // CNIC matched but Personnel No was wrong -> increment reset brute-force counter
+    const fails = (parseInt(cache.get(failKey) || "0", 10) || 0) + 1;
+    if (fails >= MAX_FAILED_ATTEMPTS) {
+      cache.put(lockKey, "1", LOCKOUT_SECONDS);
+      cache.remove(failKey);
+    } else {
+      cache.put(failKey, fails.toString(), LOCKOUT_SECONDS);
+    }
+    return { success: true, match: false };
+  } catch (err) {
+    return { success: false, match: false, error: err.toString() };
+  }
+}
+
+/**
+ * Forgot Password Method 2: Verify CNIC + Recovery Email server-side without revealing stored emails.
+ */
+function verifyRecoveryEmailForReset(cnic, email) {
+  try {
+    const cleanCnic = (cnic || "").toString().replace(/[-\s]/g, "").trim();
+    const cleanEmail = (email || "").toString().trim().toLowerCase();
+    if (cleanCnic.length < 13 || !/^\d+$/.test(cleanCnic) || !cleanEmail) {
+      return { success: true, match: false };
+    }
+
+    const cache = CacheService.getScriptCache();
+    const lockKey = "bf_reset_lock_" + cleanCnic;
+    const failKey = "bf_reset_fail_" + cleanCnic;
+    if (cache.get(lockKey)) {
+      return { success: true, match: false, locked: true };
+    }
+
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    const usersSheet = masterSs.getSheetByName("Users");
+    if (!usersSheet) {
+      return { success: true, match: false, error: "NO_EMAIL_REGISTERED" };
+    }
+
+    const data = usersSheet.getDataRange().getValues();
+    let savedEmail = "";
+    for (let i = 1; i < data.length; i++) {
+      const rowCnic = (data[i][0] || "").toString().replace(/[-\s]/g, "").trim();
+      if (rowCnic === cleanCnic) {
+        savedEmail = (data[i][3] || "").toString().trim().toLowerCase();
+        break;
+      }
+    }
+
+    if (!savedEmail) {
+      return { success: true, match: false, error: "NO_EMAIL_REGISTERED" };
+    }
+
+    if (savedEmail === cleanEmail) {
+      cache.remove(failKey);
+      const resetToken = Utilities.getUuid();
+      cache.put("reset_" + cleanCnic, resetToken, RESET_TTL_SECONDS);
+      return { success: true, match: true, resetToken: resetToken };
+    }
+
+    const fails = (parseInt(cache.get(failKey) || "0", 10) || 0) + 1;
+    if (fails >= MAX_FAILED_ATTEMPTS) {
+      cache.put(lockKey, "1", LOCKOUT_SECONDS);
+      cache.remove(failKey);
+    } else {
+      cache.put(failKey, fails.toString(), LOCKOUT_SECONDS);
+    }
+    return { success: true, match: false };
+  } catch (err) {
+    return { success: false, match: false, error: err.toString() };
+  }
+}
+
+/**
+ * Reads active months from Sheet1 (Col A = Month, Col D = Status) for Private Master Sheet.
+ */
+function getActiveMonths() {
+  try {
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    const masterSheet = masterSs.getSheetByName("Sheet1");
+    const masterData = masterSheet.getDataRange().getValues();
+
+    const months = [];
+    const seen = {};
+    for (let i = 1; i < masterData.length; i++) {
+      const m = (masterData[i][0] || "").toString().trim();
+      const status = (masterData[i][3] || "").toString().trim().toLowerCase();
+      if (status === "active" && m && m.toLowerCase() !== "month") {
+        months.push(m);
+      }
+    }
+    const uniqueReversed = [];
+    for (let j = months.length - 1; j >= 0; j--) {
+      const m = months[j];
+      if (!seen[m]) {
+        seen[m] = true;
+        uniqueReversed.push(m);
+      }
+    }
+    return { success: true, months: uniqueReversed };
+  } catch (e) {
+    return { success: false, months: [], error: e.toString() };
+  }
+}
+
+/**
+ * Reads Force Update cells M2:O2 from Sheet1 for Private Master Sheet.
+ */
+function getAppUpdateConfig() {
+  try {
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    const masterSheet = masterSs.getSheetByName("Sheet1");
+    const row = masterSheet.getRange("M2:O2").getValues()[0];
+    return {
+      success: true,
+      version: (row[0] || "1").toString().trim(),
+      status: (row[1] || "off").toString().trim(),
+      updateLink: (row[2] || "").toString().trim()
+    };
+  } catch (e) {
+    return { success: false, error: e.toString() };
+  }
+}
+
+/**
+ * Reads column L (District) of the Master Sheet and returns Active districts.
+ */
+function getAvailableDistricts() {
+  try {
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    const masterSheet = masterSs.getSheetByName("Sheet1");
+    const masterData = masterSheet.getDataRange().getValues();
+
+    const activeDistricts = new Set();
+    for (let i = 1; i < masterData.length; i++) {
+      const district = (masterData[i][11] || "").toString().trim(); // Column L
+      const status = (masterData[i][3] || "").toString().trim().toLowerCase(); // Column D
+      if (district && status === "active") {
+        activeDistricts.add(district);
+      }
+    }
+
+    return { success: true, districts: Array.from(activeDistricts) };
+  } catch (e) {
+    return { success: false, districts: [], error: e.toString() };
+  }
+}
+
+/**
+ * Authenticated HTTP Search Wrapper:
+ * Enforces valid sessionToken + exact 13-digit CNIC match before returning any payslip.
+ */
+function authorizedSearchPaySlip(selectedDistrict, selectedCategory, selectedMonth, selectedYear, searchQuery, sessionToken) {
+  const cleanQuery = (searchQuery || "").toString().replace(/[-\s]/g, "").trim();
+  if (cleanQuery.length < 13 || !/^\d+$/.test(cleanQuery)) {
+    return { success: false, message: "سیکیورٹی الرٹ: براہ کرم درست 13 ہندسوں کا شناختی کارڈ نمبر درج کریں۔" };
+  }
+  if (!isValidSessionToken(cleanQuery, sessionToken)) {
+    return { success: false, message: "سیکیورٹی الرٹ: براہ کرم پہلے اپنے شناختی کارڈ اور پاس ورڈ سے لاگ ان کریں!" };
+  }
+
+  const res = searchPaySlip(selectedDistrict, selectedCategory, selectedMonth, selectedYear, cleanQuery);
+  if (res && res.success && res.data) {
+    const returnedCnic = (res.data.cnic || "").toString().replace(/[-\s]/g, "").trim();
+    if (returnedCnic !== cleanQuery) {
+      return { success: false, message: "آپ کا ریکارڈ شناختی کارڈ سے تصدیق نہیں ہو سکا، براہ کرم ایڈمن سے رابطہ کریں" };
+    }
+  }
+  return res;
+}
+
+/**
+ * Advanced Multi-Tab Dynamic Search Engine
+ */
+function searchPaySlip(selectedDistrict, selectedCategory, selectedMonth, selectedYear, searchQuery) {
+  try {
+    if (!selectedDistrict || !selectedCategory || !selectedMonth || !selectedYear || !searchQuery) {
+      throw new Error("براہ کرم تمام معلومات درست طریقے سے درج کریں۔");
+    }
+
+    // 1. Master Sheet Connectivity
+    const masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    const masterSheet = masterSs.getSheetByName("Sheet1");
+    const masterData = masterSheet.getDataRange().getValues();
+
+    let targetSpreadsheetId = "";
+
+    for (let i = 1; i < masterData.length; i++) {
+      const rowDistrict = (masterData[i][11] || "").toString().trim().toLowerCase(); // Column L
+      const rowMonth = masterData[i][0].toString().trim().toLowerCase();
+      const rowYear = masterData[i][1].toString().trim();
+
+      if (rowDistrict === selectedDistrict.toLowerCase().trim() &&
+          rowMonth === selectedMonth.toLowerCase().trim() &&
+          rowYear === selectedYear.toString().trim()) {
+        targetSpreadsheetId = masterData[i][2].toString().trim();
+        break;
+      }
+    }
+
+    if (!targetSpreadsheetId) {
+      throw new Error(`منتخب کردہ ضلع/مہینے (${selectedDistrict} - ${selectedMonth}-${selectedYear}) کا ڈیٹا ابھی پورٹل پر اپلوڈ نہیں کیا گیا۔`);
+    }
+
+    // 2. Open Target Month/Year Spreadsheet
+    const targetSs = SpreadsheetApp.openById(targetSpreadsheetId);
+
+    let sheet = null;
+    const sheets = targetSs.getSheets();
+    for (let s = 0; s < sheets.length; s++) {
+      if (sheets[s].getName().trim().toLowerCase() === selectedCategory.trim().toLowerCase()) {
+        sheet = sheets[s];
+        break;
+      }
+    }
+
+    if (!sheet) {
+      sheet = targetSs.getSheets()[0];
+    }
+
+    // 3. FAST identity scan with native TextFinder
+    const cleanQuery = searchQuery.toString().replace(/[-\s]/g, "").trim().toLowerCase();
+    const rawQuery = searchQuery.toString().trim();
+    let candidates = [];
+    const seenCell = {};
+    function collectFinderMatches(q) {
+      if (!q) return;
+      const ranges = sheet.createTextFinder(q).matchEntireCell(false).matchCase(false).findAll();
+      for (let k = 0; k < ranges.length; k++) {
+        const rg = ranges[k];
+        const key = rg.getRow() + ":" + rg.getColumn();
+        if (!seenCell[key]) {
+          seenCell[key] = true;
+          candidates.push({ row: rg.getRow(), col: rg.getColumn() - 1 });
+        }
+      }
+    }
+    collectFinderMatches(cleanQuery);
+    if (rawQuery.toLowerCase() !== cleanQuery) collectFinderMatches(rawQuery);
+
+    if (candidates.length === 0) {
+      const fullData = sheet.getDataRange().getValues();
+      for (let i = 0; i < fullData.length; i++) {
+        const cA = (fullData[i][0] || "").toString().toLowerCase().replace(/[-\s]/g, "");
+        const cB = (fullData[i][1] || "").toString().toLowerCase().replace(/[-\s]/g, "");
+        if (cA.indexOf(cleanQuery) !== -1) candidates.push({ row: i + 1, col: 0 });
+        if (cB.indexOf(cleanQuery) !== -1) candidates.push({ row: i + 1, col: 1 });
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { success: false, message: `منتخب کردہ کیٹیگری (${selectedCategory}) میں اس نمبر کا کوئی ریکارڈ نہیں ملا۔` };
+    }
+
+    // 4. Parse candidates and merge pay items/deductions
+    let bestBlock = null;
+    let bestParsed = null;
+    let bestScore = -1;
+    let allParsedCandidates = [];
+
+    const lastRow = sheet.getLastRow();
+    candidates.forEach(candidate => {
+      const R = candidate.row;
+      const matchCol = candidate.col;
+
+      const topRow = Math.max(1, R - 60);
+      const botRow = Math.min(lastRow, R + 80);
+      const win = sheet.getRange(topRow, 1, botRow - topRow + 1, 2).getValues();
+      const rel = R - topRow;
+
+      let startRel = 0;
+      for (let i = rel; i >= 0; i--) {
+        const cA = (win[i][0] || "").toString().trim();
+        const cB = (win[i][1] || "").toString().trim();
+        if (cA.indexOf("S#:") === 0 || cA.indexOf("Month:") === 0 ||
+            cB.indexOf("S#:") === 0 || cB.indexOf("Month:") === 0) {
+          startRel = (i > 0) ? (i - 1) : i;
+          break;
+        }
+      }
+
+      const sPattern = /S#:\s*\S+/;
+      let endRel = win.length - 1;
+      for (let i = rel + 1; i < win.length; i++) {
+        const cA = (win[i][0] || "").toString();
+        const cB = (win[i][1] || "").toString();
+        if (sPattern.test(cA) || sPattern.test(cB)) {
+          endRel = Math.max(i - 2, rel);
+          break;
+        }
+      }
+
+      if (endRel - startRel > 100) {
+        endRel = Math.min(rel + 30, win.length - 1);
+      }
+
+      const block = [];
+      for (let r = startRel; r <= endRel; r++) {
+        block.push(win[r]);
+      }
+
+      const parsed = parsePayslipBlock(block, matchCol);
+
+      let score = parsed.payItems.length;
+      if (parsed.payItems.some(p => p.code === "0001")) score += 100;
+
+      const candPers = (parsed.personnelNo || "").toString().replace(/[-\s]/g, "").toLowerCase();
+      const candCnic = (parsed.cnic || "").toString().replace(/[-\s]/g, "").toLowerCase();
+      if (candPers && candPers === cleanQuery) score += 100000;
+      if (candCnic && candCnic === cleanQuery) score += 100000;
+
+      allParsedCandidates.push({ block: block, parsed: parsed, score: score });
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestBlock = block;
+        bestParsed = parsed;
+      }
+    });
+
+    const candidatesByScoreDesc = allParsedCandidates.slice().sort((a, b) => b.score - a.score);
+
+    const mergedPayItemsMap = {};
+    const mergedDeductionsMap = {};
+    candidatesByScoreDesc.forEach(cand => {
+      cand.parsed.payItems.forEach(item => {
+        if (!(item.code in mergedPayItemsMap)) mergedPayItemsMap[item.code] = item;
+      });
+      cand.parsed.deductions.forEach(item => {
+        if (!(item.code in mergedDeductionsMap)) mergedDeductionsMap[item.code] = item;
+      });
+    });
+
+    bestParsed.payItems = Object.keys(mergedPayItemsMap).map(code => mergedPayItemsMap[code]);
+    bestParsed.deductions = Object.keys(mergedDeductionsMap).map(code => mergedDeductionsMap[code]);
+
+    return {
+      success: true,
+      category: sheet.getName(),
+      month: selectedMonth,
+      year: selectedYear,
+      rows: bestBlock,
+      data: bestParsed
+    };
+
+  } catch (error) {
+    return { success: false, message: error.toString() };
+  }
+}
+
+function parsePayslipBlock(rows, preferCol) {
+  const lines = rows.map(r => {
+    let cell;
+    if (preferCol === 0 || preferCol === 1) {
+      cell = r[preferCol];
+    } else {
+      cell = (r[1] !== undefined && r[1] !== null && r[1] !== "") ? r[1] : r[0];
+    }
+    return (cell !== undefined && cell !== null) ? cell.toString() : "";
+  });
+
+  const data = {
+    officeTitle: "Dist. Govt. KP-Provincial",
+    officeSubTitle: "",
+    monthYear: "",
+    name: "",
+    personnelNo: "",
+    cnic: "",
+    dob: "",
+    lengthOfService: "",
+    employmentCategory: "",
+    designation: "",
+    ddoTitle: "",
+    ddoCode: "",
+    payrollSection: "",
+    gpfSection: "",
+    gpfAccountNo: "",
+    gpfInterestApplied: "",
+    gpfBalance: "",
+    payScale: "",
+    payScaleType: "",
+    bps: "",
+    payItems: [],
+    deductions: [],
+    incomeTax: { payable: "", recoveredTill: "", exempted: "", recoverable: "" },
+    grossPay: "",
+    totalDeductions: "",
+    netPay: "",
+    payeeName: "",
+    accountNo: "",
+    bankDetails: "",
+    footerNote1: "System generated document",
+    footerNote2: ""
+  };
+
+  let section = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let m;
+
+    if (i === 0 || (!data.officeSubTitle && !/[:#]/.test(trimmed) && trimmed.split(" ").length <= 3 && !section)) {
+      data.officeSubTitle = "District Accounts Office " + trimmed;
+      continue;
+    }
+
+    if (m = line.match(/S#:\s*(\S+)\s+P Sec:\s*(\S+)\s+Month:\s*(.+)/i)) {
+      data.payrollSection = m[2];
+      data.gpfSection = m[2];
+      data.monthYear = m[3].trim().replace(/\s+/, "-");
+      continue;
+    }
+
+    if (/^PAYS AND ALLOWANCES:/i.test(trimmed)) { section = "PAY"; continue; }
+    if (/^DEDUCTIONS:/i.test(trimmed)) { section = "DED"; continue; }
+
+    if (!section && !data.ddoCode && (m = line.match(/^\s*([A-Z0-9]+)\s*-\s*(.+)/))) {
+      data.ddoCode = m[1];
+      data.ddoTitle = m[2].trim();
+      continue;
+    }
+
+    if (m = line.match(/Pers\s*#:\s*(\S*)/i)) {
+      data.personnelNo = m[1] || "";
+      continue;
+    }
+
+    if (m = line.match(/Name:\s*(.*?)\s{2,}NTN:\s*(\S*)/i)) {
+      data.name = m[1].trim();
+      continue;
+    }
+
+    if (m = line.match(/^(.+?)\s{2,}GPF\s*#:\s*(.+)/i)) {
+      data.designation = m[1].trim();
+      data.gpfAccountNo = m[2].trim();
+      continue;
+    }
+
+    if (m = line.match(/CNIC No\.?\s*(\d+)/i)) {
+      data.cnic = m[1];
+      continue;
+    }
+
+    if (/GPF Interest Applied/i.test(trimmed)) {
+      data.gpfInterestApplied = "Applied";
+      continue;
+    }
+
+    if (m = line.match(/^\s*(\d{1,2})\s+(Active\s+\S+)/i)) {
+      data.bps = m[1];
+      data.payScale = "BPS For - " + new Date().getFullYear();
+      data.payScaleType = "Civil";
+      data.employmentCategory = m[2].trim();
+      continue;
+    }
+
+    if (m = line.match(/Gross Pay and Allowances\s+([\d,]+\.\d{2})/i)) {
+      data.grossPay = m[1];
+      continue;
+    }
+
+    if (m = line.match(/IT Payable\s+([\d,]+\.\d{2})\s+Deducted\s+([\d,]+\.\d{2})(?:\s+TAX:\((\d+)\)\s+([\d,]+\.\d{2}))?/i)) {
+      data.incomeTax.recoverable = m[1];
+      data.incomeTax.recoveredTill = m[2];
+      if (m[3]) {
+        data.deductions.push({ code: m[3], label: "Income Tax", amount: m[4] });
+      }
+      continue;
+    }
+
+    if (m = line.match(/GPF Balance\s+([\d,]+\.\d{2})\s+DCPS Balanc\s+([\d,]+\.\d{2})\s+Subrc:\s*([\d,]+\.\d{2})?/i)) {
+      data.gpfBalance = m[1];
+      if (m[3]) {
+        data.deductions.push({ code: "3012", label: "GPF Subscription", amount: m[3] });
+      }
+      continue;
+    }
+
+    if (m = line.match(/Total Deductions\s+([\d,]+\.\d{2})/i)) {
+      data.totalDeductions = m[1];
+      continue;
+    }
+
+    if (m = line.trim().match(/^(\d{3,4})-(.+?)\s{2,}([\d,]+\.\d{2})\s*$/)) {
+      const item = { code: m[1], label: m[2].trim(), amount: m[3] };
+      if (section === "PAY") data.payItems.push(item);
+      else if (section === "DED") data.deductions.push(item);
+      continue;
+    }
+
+    if (/^D\.O\.B/i.test(trimmed)) { continue; }
+
+    if (m = line.match(/^\s*(\d{2}\.\d{2}\.\d{4})\s+(.+)/)) {
+      data.dob = m[1];
+      data.bankDetails = m[2].trim();
+      continue;
+    }
+
+    if (m = line.match(/^\s*(\d+\s+Years?\s+\d+\s+Months?\s+\d+\s+Days?)\s+(\d+)/i)) {
+      data.lengthOfService = m[1];
+      data.accountNo = m[2];
+      continue;
+    }
+
+    if (!data.accountNo && (m = trimmed.match(/^(\d{8,20})$/))) {
+      data.accountNo = m[1];
+      continue;
+    }
+
+    if (/^[\d,]+(\.\d{2})?$/.test(trimmed) && !data.netPay) {
+      data.netPay = trimmed;
+      continue;
+    }
+  }
+
+  data.payeeName = data.name;
+
+  return data;
+}
+
+function pingAndGetOnlineCount(userId) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var props = PropertiesService.getScriptProperties();
+
+    if (!userId || userId === "") {
+      userId = "usr_" + Math.random().toString(36).substring(2, 9);
+    }
+
+    var alreadyCounted = cache.get(userId + "_total_tracked");
+    var currentTotal = props.getProperty("total_visitors");
+    var totalCount = currentTotal ? parseInt(currentTotal) : 0;
+
+    if (!alreadyCounted) {
+      totalCount++;
+      props.setProperty("total_visitors", totalCount.toString());
+      cache.put(userId + "_total_tracked", "yes", 7200);
+    }
+
+    cache.put(userId, "active", 30);
+
+    var userListStr = cache.get("active_user_list");
+    var userList = userListStr ? JSON.parse(userListStr) : [];
+
+    if (userList.indexOf(userId) === -1) {
+      userList.push(userId);
+    }
+
+    var cleanList = [];
+    userList.forEach(function(id) {
+      if (cache.get(id) === "active") {
+        cleanList.push(id);
+      }
+    });
+
+    cache.put("active_user_list", JSON.stringify(cleanList), 60);
+
+    return {
+      success: true,
+      userId: userId,
+      liveCount: cleanList.length,
+      totalCount: totalCount
+    };
+
+  } catch(e) {
+    return { success: false, liveCount: 1, totalCount: 0, error: e.toString() };
+  }
+}
+
+function getLiveBannerNews() {
+  try {
+    var masterSs = SpreadsheetApp.getActiveSpreadsheet();
+    var masterSheet = masterSs.getSheetByName("Sheet1");
+    var rowData = masterSheet.getRange("E2:K2").getValues()[0];
+
+    var bHeading = (rowData[0] || "").toString().trim();
+    var bText    = (rowData[1] || "").toString().trim();
+    var bLink    = (rowData[2] || "").toString().trim();
+    var pStatus  = (rowData[3] || "").toString().trim();
+    var pHeading = (rowData[4] || "").toString().trim();
+    var pText    = (rowData[5] || "").toString().trim();
+    var pLink    = (rowData[6] || "").toString().trim();
+
+    return {
+      success: true,
+      bannerHeading: bHeading || "اہم اپڈیٹ: ہمارا واٹس ایپ چینل جوائن کریں!",
+      bannerText: bText || "خیبر ایلیمنٹری اینڈ سیکنڈری ایجوکیشن کی تازہ خبریں اپڈیٹس کے لیے ہمارا واٹس ایپ چینل جوائن کریں۔",
+      bannerLink: bLink || "https://whatsapp.com/channel/0029VaCK4y0EquiKbkl09S1A",
+      popupStatus: pStatus || "Show",
+      popupHeading: pHeading || "مبارک ہو! آپ کی پے سلپ مل گئی ہے",
+      popupText: pText || "اگر آپ چاہتے ہیں کہ اگلے مہینے کی سیلری اپڈیٹ نوٹیفیکیشنز سب سے پہلے آپ کے واٹس ایپ پر ملیں، تو ابھی جوائن کریں!",
+      popupLink: pLink || "https://whatsapp.com/channel/0029VaCK4y0EquiKbkl09S1A"
+    };
+  } catch(e) {
+    return { success: false, error: e.toString() };
+  }
+}

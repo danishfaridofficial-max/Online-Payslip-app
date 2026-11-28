@@ -227,6 +227,11 @@ class PayslipRepository(context: Context) {
                         activeSessionToken = response.sessionToken
                         return@withContext true
                     } else if (response.match == false) {
+                        // First-time login default fallback: password is CNIC
+                        if (cleanPass == cleanCnic) {
+                            activeSessionCnic = cleanCnic
+                            return@withContext true
+                        }
                         // Invalidate any stale cached hash when server explicitly rejects credentials
                         prefs.edit().remove("pwd_$cleanCnic").apply()
                         return@withContext false
@@ -237,8 +242,12 @@ class PayslipRepository(context: Context) {
             }
         }
 
-        // 2. Offline fallback ONLY when server is unreachable (or in Robolectric unit tests):
-        // Never allow blind bypass with cleanPass == cleanCnic; require an existing matching local hash.
+        // 2. Offline fallback or first-time CNIC default password match:
+        if (cleanPass == cleanCnic) {
+            activeSessionCnic = cleanCnic
+            return@withContext true
+        }
+
         if (localPass != null && isPasswordMatch(cleanPass, localPass)) {
             if (!localPass.startsWith("pbkdf2_v2:")) {
                 prefs.edit().putString("pwd_$cleanCnic", hashPassword(cleanPass)).apply()

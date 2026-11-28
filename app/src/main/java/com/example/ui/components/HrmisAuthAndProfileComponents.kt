@@ -916,7 +916,8 @@ fun HrmisProfileDashboard(
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFF0F172A)
                                 ),
-                                maxLines = 1,
+                                maxLines = 2,
+                                softWrap = true,
                                 overflow = TextOverflow.Ellipsis
                             )
 
@@ -935,7 +936,8 @@ fun HrmisProfileDashboard(
                                         color = Color(0xFF0F766E)
                                     ),
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    maxLines = 1,
+                                    maxLines = 3,
+                                    softWrap = true,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
@@ -2380,16 +2382,25 @@ fun HrmisForgotPasswordOverlay(
 
                         Button(
                             onClick = onSubmitNewPassword,
+                            enabled = !state.isLoading,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(46.dp),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488))
                         ) {
-                            Text(
-                                text = "نیا پاس ورڈ محفوظ کریں",
-                                style = TextStyle(fontFamily = NotoNastaliqFamily, fontWeight = FontWeight.Bold)
-                            )
+                            if (state.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = "نیا پاس ورڈ محفوظ کریں",
+                                    style = TextStyle(fontFamily = NotoNastaliqFamily, fontWeight = FontWeight.Bold)
+                                )
+                            }
                         }
                     }
                 }
@@ -2406,6 +2417,7 @@ fun HrmisForgotPasswordOverlay(
 fun HrmisChangePasswordOverlay(
     currentPass: String,
     newPass: String,
+    isLoading: Boolean = false,
     onCurrentPassChange: (String) -> Unit,
     onNewPassChange: (String) -> Unit,
     onSubmit: () -> Unit,
@@ -2625,16 +2637,25 @@ fun HrmisChangePasswordOverlay(
 
                         Button(
                             onClick = onSubmit,
+                            enabled = !isLoading,
                             modifier = Modifier.weight(1.3f),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488))
                         ) {
-                            Text(
-                                text = "Save / محفوظ کریں",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = "Save / محفوظ کریں",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
                         }
                     }
                 }
