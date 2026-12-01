@@ -253,7 +253,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshPortal() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, loadingMessage = "تازہ ترین ڈیٹا گوگل شیٹ سے لائیو حاصل کیا جا رہا ہے...") }
+            _uiState.update { it.copy(isLoading = true, loadingMessage = "تازہ ترین ڈیٹا محفوظ سرور سے لائیو حاصل کیا جا رہا ہے...") }
             try {
                 val months = repository.getActiveMonthsFromMaster()
                 if (months.isNotEmpty()) {
@@ -279,7 +279,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         selectedMonth = latestMonth,
                         isLoading = false,
-                        toastMessage = "✓ پورٹل اور گوگل شیٹ کا ڈیٹا کامیابی سے ریفریش ہو گیا ہے۔",
+                        toastMessage = "✓ پورٹل اور سرور کا ڈیٹا کامیابی سے ریفریش ہو گیا ہے۔",
                         toastType = "success"
                     )
                 }
@@ -919,7 +919,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        _uiState.update { it.copy(isLoading = true, loadingMessage = "نیا پاس ورڈ گوگل شیٹ میں محفوظ کیا جا رہا ہے...") }
+        _uiState.update { it.copy(isLoading = true, loadingMessage = "نیا پاس ورڈ محفوظ سرور میں محفوظ کیا جا رہا ہے...") }
         viewModelScope.launch {
             val isSaved = repository.savePasswordOnline(cleanCnic, newPass)
             if (isSaved) {
@@ -929,7 +929,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
                         showForgotPasswordModal = false,
                         loginCnic = cleanCnic,
                         loginPassword = newPass,
-                        toastMessage = "✓ نیا پاس ورڈ شیٹ اور سسٹم میں کامیابی سے محفوظ ہو گیا ہے! اب لاگ ان کریں۔",
+                        toastMessage = "✓ نیا پاس ورڈ سرور اور سسٹم میں کامیابی سے محفوظ ہو گیا ہے! اب لاگ ان کریں۔",
                         toastType = "success"
                     )
                 }
@@ -989,7 +989,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
 
-            _uiState.update { it.copy(loadingMessage = "نیا پاس ورڈ گوگل شیٹ میں محفوظ کیا جا رہا ہے...") }
+            _uiState.update { it.copy(loadingMessage = "نیا پاس ورڈ محفوظ سرور میں محفوظ کیا جا رہا ہے...") }
             val isSaved = repository.savePasswordOnline(cnic, newPass)
             if (isSaved) {
                 _uiState.update {
@@ -997,7 +997,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
                         isLoading = false,
                         showChangePasswordModal = false,
                         loginPassword = newPass,
-                        toastMessage = "✓ نیا پاس ورڈ شیٹ اور سسٹم میں کامیابی سے محفوظ ہو گیا ہے۔",
+                        toastMessage = "✓ نیا پاس ورڈ سرور اور سسٹم میں کامیابی سے محفوظ ہو گیا ہے۔",
                         toastType = "success"
                     )
                 }
@@ -1037,7 +1037,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     employeeEmail = email,
                     showEditEmailModal = false,
-                    toastMessage = "✓ ریکوری ای میل گوگل شیٹ میں محفوظ کی جا رہی ہے...",
+                    toastMessage = "✓ ریکوری ای میل محفوظ سرور میں محفوظ کی جا رہی ہے...",
                     toastType = "info"
                 )
             }
@@ -1046,7 +1046,7 @@ class PayslipViewModel(application: Application) : AndroidViewModel(application)
                 val success = repository.saveEmailOnline(cnic, email)
                 _uiState.update {
                     it.copy(
-                        toastMessage = if (success) "✓ ریکوری ای میل گوگل شیٹ اور سسٹم میں تاریخ و وقت کے ساتھ محفوظ ہو گئی ہے۔"
+                        toastMessage = if (success) "✓ ریکوری ای میل محفوظ سرور اور سسٹم میں تاریخ و وقت کے ساتھ محفوظ ہو گئی ہے۔"
                         else "✓ ریکوری ای میل سسٹم میں کامیابی سے محفوظ ہو گئی ہے۔",
                         toastType = "success"
                     )

@@ -1152,6 +1152,14 @@ fun PayslipDetailDialog(
     var isGeneratingPdf by remember { mutableStateOf(false) }
     var showRewardedAdDialog by remember { mutableStateOf(false) }
     var pendingActionType by remember { mutableStateOf("download") } // "download" or "share"
+    var downloadStatusMessage by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    LaunchedEffect(downloadStatusMessage) {
+        if (downloadStatusMessage != null) {
+            kotlinx.coroutines.delay(4000L)
+            downloadStatusMessage = null
+        }
+    }
 
     val triggerDownloadAction: () -> Unit = {
         isGeneratingPdf = true
@@ -1161,10 +1169,10 @@ fun PayslipDetailDialog(
             }
             isGeneratingPdf = false
             if (file != null) {
-                Toast.makeText(context, "پی ڈی ایف Downloads فولڈر میں محفوظ ہو گئی ہے!", Toast.LENGTH_LONG).show()
+                downloadStatusMessage = Pair("پی ڈی ایف Downloads فولڈر میں محفوظ ہو گئی ہے!", true)
                 PdfUtil.openPdf(context, file)
             } else {
-                Toast.makeText(context, "پی ڈی ایف بنانے میں خرابی", Toast.LENGTH_SHORT).show()
+                downloadStatusMessage = Pair("پی ڈی ایف بنانے میں خرابی", false)
             }
         }
     }
@@ -1604,9 +1612,55 @@ fun PayslipDetailDialog(
                 }
             }
         }
+
+        // Professional Highlighted Success / Error Banner floating on top
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            val status = downloadStatusMessage
+            if (status != null) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (status.second) Color(0xFF0F766E) else Color(0xFFDC2626),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .background(Color.White.copy(alpha = 0.2f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (status.second) Icons.Default.Check else Icons.Default.Error,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Text(
+                            text = status.first,
+                            style = TextStyle(
+                                fontFamily = NotoNastaliqFamily,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
     }
-    }
-}
 
     // High-Converting Rewarded Video Modal before PDF Generation / Download / Share
     if (showRewardedAdDialog) {
@@ -1637,6 +1691,8 @@ fun PayslipDetailDialog(
             }
         )
     }
+}
+}
 }
 
 /**
@@ -2035,12 +2091,7 @@ fun UnityBannerAd(modifier: Modifier = Modifier) {
     }
 
     LaunchedEffect(isSdkInitialized, activity) {
-        if (
-            isSdkInitialized &&
-            activity != null &&
-            bannerView == null &&
-            com.example.util.UnityAdsManager.isBannerSupported
-        ) {
+        if (isSdkInitialized && activity != null && bannerView == null && com.example.util.UnityAdsManager.isBannerSupported) {
             com.example.util.UnityAdsManager.loadBanner(
                 activity = activity,
                 onLoaded = { loadedView ->
@@ -2072,7 +2123,7 @@ fun UnityBannerAd(modifier: Modifier = Modifier) {
             contentAlignment = Alignment.Center
         ) {
             androidx.compose.ui.viewinterop.AndroidView(
-                factory = { currentBanner },
+                factory = { ctx -> currentBanner },
                 modifier = Modifier
                     .width(320.dp)
                     .height(50.dp)
